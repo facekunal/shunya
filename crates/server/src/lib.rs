@@ -4,6 +4,7 @@ pub mod blobs;
 mod changes;
 mod committer;
 mod error;
+pub mod read;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -126,6 +127,7 @@ fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .merge(blobs::routes())
         .merge(changes::routes())
+        .merge(read::routes())
         .with_state(state)
 }
 

@@ -86,6 +86,16 @@ Contents are stored under `$SHUNYA_DATA_DIR/blobs/ab/cd/<hash>`. A 200 or 201 is
 
 A path is UTF-8, `/`-separated and relative, with no empty, `.`, `..` or `.shunya` segment, no backslash and no control character, at most 4096 bytes and 255 bytes per segment. Within a change, deletes apply before puts, so deleting `a` and putting `a/b` is valid.
 
+### Reading
+
+Every read is of one revision. `rev` (or `to`) defaults to head, and the reply names the revision used, so a client can pin it for later pages. A revision above head is 400 `rev_above_head`. Pages end when there is no `next_cursor` (or `next_before`); a cursor only works with the query that produced it.
+
+| Request | Reply |
+|---|---|
+| `GET /v1/tree?path=&rev=&recursive=&limit=&cursor=` | `{"rev", "entries": [{"path", "kind": "file"/"dir", "hash", "size"}], "next_cursor"}`: the children of a directory (`path` empty for the root), everything below it with `recursive=true`, or the single entry if `path` is a file. 404 if `path` does not exist at `rev`. `limit` defaults to 1000, at most 10,000. |
+| `GET /v1/diff?from=&to=&prefix=&limit=&cursor=` | `{"from", "to", "entries": [{"path", "hash", "size"}], "next_cursor"}`: each file that changed in `(from, to]` below any `prefix` (repeatable; none means everything), with its state at `to`. `hash` is null if the file is gone. A prefix matches the path itself and below, never a sibling: `src` does not match `src-old`. |
+| `GET /v1/log?path=&before=&limit=` | `{"rev", "entries": [{"rev", "base_rev", "author", "message", "time", "paths"}], "next_before"}`: changes newest first, below `before`, optionally only those touching `path` or anything below it. `limit` defaults to 100, at most 1000. |
+
 Each server process has one committer that takes changes from a bounded queue and commits several per Postgres transaction. The transaction locks the single `head` row, so several server processes can share one database and still produce gapless revisions in one order.
 
 The CLI is `cargo run -p shunya-cli -- --help`. It has no commands yet.

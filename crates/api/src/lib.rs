@@ -181,6 +181,94 @@ pub mod blob_errors {
     pub const NOT_FOUND: &str = "not_found";
 }
 
+/// What a tree entry is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    File,
+    Dir,
+}
+
+/// A file or directory, as listed by `GET /v1/tree`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeEntry {
+    pub path: String,
+    pub kind: Kind,
+    /// For files only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    /// For files only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
+/// Reply to `GET /v1/tree`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeResponse {
+    /// The revision listed. Later pages are of the same revision.
+    pub rev: u64,
+    /// Sorted by path, byte-wise.
+    pub entries: Vec<TreeEntry>,
+    /// Pass as `cursor` for the next page; absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// A file that changed between two revisions, and its state at the later one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffEntry {
+    pub path: String,
+    /// `None` if there is no file at `path` at the later revision.
+    pub hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
+/// Reply to `GET /v1/diff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffResponse {
+    pub from: u64,
+    pub to: u64,
+    /// Sorted by path, byte-wise.
+    pub entries: Vec<DiffEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// One change, as listed by `GET /v1/log`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub rev: u64,
+    pub base_rev: u64,
+    pub author: String,
+    pub message: String,
+    /// RFC 3339, in UTC.
+    pub time: String,
+    /// Every path the change put or deleted, in the order sent.
+    pub paths: Vec<String>,
+}
+
+/// Reply to `GET /v1/log`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogResponse {
+    /// The head revision when the log was read.
+    pub rev: u64,
+    /// Newest first.
+    pub entries: Vec<LogEntry>,
+    /// Pass as `before` for the next page; absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before: Option<u64>,
+}
+
+/// Error codes of the read API.
+pub mod read_errors {
+    pub const INVALID_QUERY: &str = "invalid_query";
+    pub const INVALID_PATH: &str = "invalid_path";
+    pub const INVALID_CURSOR: &str = "invalid_cursor";
+    pub const REV_ABOVE_HEAD: &str = "rev_above_head";
+    pub const NOT_FOUND: &str = "not_found";
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
