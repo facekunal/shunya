@@ -58,6 +58,21 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+### Crash test
+
+A separate harness checks that no acknowledged change is ever lost. Many writers commit overlapping changes through two `shunya-server` processes on one database while the harness kills a server with SIGKILL, or Postgres with `docker compose kill`, at random moments and restarts it. Writers retry unknown outcomes with the same idempotency key. Afterwards it checks that every acknowledged revision exists with exactly the ops that were sent, revisions are gapless, no committed change touched a path that changed after its `base_rev`, replaying the log from revision 0 gives the stored tree at every revision, every referenced blob exists and matches its hash, and each idempotency key produced at most one revision.
+
+It kills the shared Postgres, so run it on its own:
+
+```sh
+docker compose up -d --wait
+cargo test -p shunya-server --test crash -- --ignored --nocapture
+```
+
+It prints its random seed. `SHUNYA_CRASH_SEED` repeats a run, `SHUNYA_CRASH_CYCLES` sets the number of kill-and-restart cycles (default 20) and `SHUNYA_CRASH_WRITERS` the number of writers (default 24). `SHUNYA_CRASH_PG_KILL` and `SHUNYA_CRASH_PG_START` replace the commands that kill and start Postgres. A scheduled CI job (`crash.yml`) runs it nightly, and it can be started by hand.
+
+What it does not cover: killing a process leaves the operating system's page cache intact, so it cannot show that data reaches the disk itself. Power loss on real hardware, a kernel crash and disk loss are not tested.
+
 Each test server creates its own database and drops it afterwards, so the database user needs permission to create databases. To test against another Postgres, set `SHUNYA_TEST_DATABASE_URL`. A test run that is killed can leave `shunya_test_*` databases behind; `docker compose down -v` deletes them, along with all other local data.
 
 ## HTTP API

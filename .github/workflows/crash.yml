@@ -1,0 +1,37 @@
+name: Crash test
+
+# Kills shunya-server and Postgres at random moments and checks that no acknowledged
+# change is lost. Too slow and too disruptive for every pull request.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      cycles:
+        description: Kill-and-restart cycles
+        default: "20"
+      seed:
+        description: Random seed (empty for a new one)
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  crash:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # Postgres runs under Compose, not as a job service, so the harness can kill it.
+      - run: docker compose up -d --wait
+      - name: Run the harness
+        env:
+          SHUNYA_CRASH_CYCLES: ${{ inputs.cycles || '20' }}
+          SHUNYA_CRASH_SEED: ${{ inputs.seed }}
+        run: |
+          # An empty seed means "pick one"; the harness prints it either way.
+          if [ -z "$SHUNYA_CRASH_SEED" ]; then unset SHUNYA_CRASH_SEED; fi
+          cargo test --locked -p shunya-server --test crash -- --ignored --nocapture
