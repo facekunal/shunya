@@ -50,6 +50,20 @@ curl -i http://127.0.0.1:7420/healthz   # in another terminal
 
 There is no authentication, so only listen on a trusted network. Migrations run when the server starts.
 
+## HTTP API
+
+Hashes are SHA-256, written as 64 lowercase hex digits. Errors are JSON: `{"error": "<code>", "message": "..."}`.
+
+### File contents
+
+| Request | Reply |
+|---|---|
+| `PUT /v1/blobs/{hash}` with the raw bytes | 201 if stored, 200 if already present, 400 `hash_mismatch` if the bytes do not hash to `{hash}`, 413 `too_large` above 16 MiB |
+| `GET /v1/blobs/{hash}` | The bytes, or 404 |
+| `POST /v1/blobs/missing` with `{"hashes": [...]}` | `{"missing": [...]}`: the hashes the server lacks, in request order, without repeats. At most 10,000 hashes. |
+
+Contents are stored under `$SHUNYA_DATA_DIR/blobs/ab/cd/<hash>`. A 200 or 201 is sent only once the bytes and the directory entries that name them are synced to disk. Every server process must use the same `SHUNYA_DATA_DIR`.
+
 The CLI is `cargo run -p shunya-cli -- --help`. It has no commands yet.
 
 Run the checks, which CI also runs:

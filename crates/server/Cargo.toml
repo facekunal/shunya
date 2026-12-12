@@ -6,19 +6,25 @@ publish.workspace = true
 
 [features]
 # Helpers that start a throwaway server, for this crate's tests and the CLI's.
-testing = ["dep:tempfile", "dep:uuid"]
+testing = ["dep:uuid"]
 
 [dependencies]
 clap.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+shunya-api.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-tempfile = { workspace = true, optional = true }
+tempfile.workspace = true
 uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
-reqwest.workspace = true
+futures.workspace = true
+reqwest = { workspace = true, features = ["json"] }
 shunya-server = { path = ".", features = ["testing"] }

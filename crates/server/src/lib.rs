@@ -1,20 +1,25 @@
 //! The Shunya server, as a library so that tests can run it in-process.
 
+pub mod blobs;
+mod error;
 #[cfg(feature = "testing")]
 pub mod testing;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{FromRef, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
+
+use crate::blobs::BlobStore;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -38,6 +43,12 @@ impl Server {
         std::fs::create_dir_all(&config.data_dir).with_context(|| {
             format!("cannot create data directory {}", config.data_dir.display())
         })?;
+        let blobs = BlobStore::open(&config.data_dir).with_context(|| {
+            format!(
+                "cannot open the content store in {}",
+                config.data_dir.display()
+            )
+        })?;
         let pool = PgPoolOptions::new()
             .max_connections(config.max_db_connections)
             .acquire_timeout(CONNECT_TIMEOUT)
@@ -53,7 +64,10 @@ impl Server {
             .with_context(|| format!("cannot listen on {}", config.listen))?;
         Ok(Self {
             listener,
-            router: router(pool),
+            router: router(AppState {
+                pool,
+                blobs: Arc::new(blobs),
+            }),
         })
     }
 
@@ -67,10 +81,30 @@ impl Server {
     }
 }
 
-fn router(pool: PgPool) -> Router {
+/// What request handlers share.
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: PgPool,
+    pub blobs: Arc<BlobStore>,
+}
+
+impl FromRef<AppState> for PgPool {
+    fn from_ref(state: &AppState) -> Self {
+        state.pool.clone()
+    }
+}
+
+impl FromRef<AppState> for Arc<BlobStore> {
+    fn from_ref(state: &AppState) -> Self {
+        state.blobs.clone()
+    }
+}
+
+fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
-        .with_state(pool)
+        .merge(blobs::routes())
+        .with_state(state)
 }
 
 async fn healthz(State(pool): State<PgPool>) -> StatusCode {
