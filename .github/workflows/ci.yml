@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: shunya
+          POSTGRES_PASSWORD: shunya
+          POSTGRES_DB: shunya
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U shunya -d shunya"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      SHUNYA_TEST_DATABASE_URL: postgres://shunya:shunya@127.0.0.1:5432/shunya
+    steps:
+      - uses: actions/checkout@v7
+      # Version and components come from rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace

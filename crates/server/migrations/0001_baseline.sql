@@ -1,0 +1,2 @@
+-- Baseline, so this directory exists in every clone. Tables arrive with the commit engine.
+-- Never edit a migration that has run anywhere: add a new one.
