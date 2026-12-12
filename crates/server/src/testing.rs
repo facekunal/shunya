@@ -37,6 +37,15 @@ impl TestServer {
         Self::start_on(database, data_dir).await
     }
 
+    /// Like [`TestServer::start`], with changes to the configuration.
+    pub async fn start_with(configure: impl FnOnce(&mut Config)) -> Self {
+        let database = Arc::new(TestDatabase::create().await);
+        let data_dir = Arc::new(tempfile::tempdir().expect("create a temporary data directory"));
+        let mut config = test_config(&database.url, data_dir.path());
+        configure(&mut config);
+        Self::bind(config, database, data_dir).await
+    }
+
     /// Another server process on the same database and data directory, as in a
     /// deployment with several processes, or after a restart.
     pub async fn start_sibling(&self) -> Self {
@@ -44,9 +53,12 @@ impl TestServer {
     }
 
     async fn start_on(database: Arc<TestDatabase>, data_dir: Arc<TempDir>) -> Self {
-        let server = Server::bind(test_config(&database.url, data_dir.path()))
-            .await
-            .expect("start the test server");
+        let config = test_config(&database.url, data_dir.path());
+        Self::bind(config, database, data_dir).await
+    }
+
+    async fn bind(config: Config, database: Arc<TestDatabase>, data_dir: Arc<TempDir>) -> Self {
+        let server = Server::bind(config).await.expect("start the test server");
         let url = format!("http://{}", server.local_addr().expect("local address"));
         Self {
             url,
@@ -63,6 +75,7 @@ fn test_config(database_url: &str, data_dir: &Path) -> Config {
         data_dir: data_dir.to_owned(),
         listen: ([127, 0, 0, 1], 0).into(),
         max_db_connections: POOL_SIZE,
+        commit_queue_capacity: 1024,
     }
 }
 

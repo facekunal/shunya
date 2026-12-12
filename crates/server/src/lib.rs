@@ -1,12 +1,15 @@
 //! The Shunya server, as a library so that tests can run it in-process.
 
 pub mod blobs;
+mod changes;
+mod committer;
 mod error;
 #[cfg(feature = "testing")]
 pub mod testing;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,10 +19,11 @@ use axum::extract::{FromRef, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::net::TcpListener;
 
 use crate::blobs::BlobStore;
+use crate::changes::CommitQueue;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -30,6 +34,8 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub listen: SocketAddr,
     pub max_db_connections: u32,
+    /// How many changes may wait for the committer before new ones get 503.
+    pub commit_queue_capacity: usize,
 }
 
 /// A server that is connected, migrated and listening, but not yet answering.
@@ -49,10 +55,14 @@ impl Server {
                 config.data_dir.display()
             )
         })?;
+        let options = PgConnectOptions::from_str(&config.database_url)
+            .context("invalid database URL")?
+            // A commit is reported only once it is on disk, whatever the server default.
+            .options([("synchronous_commit", "on")]);
         let pool = PgPoolOptions::new()
             .max_connections(config.max_db_connections)
             .acquire_timeout(CONNECT_TIMEOUT)
-            .connect(&config.database_url)
+            .connect_with(options)
             .await
             .context("cannot connect to the database")?;
         sqlx::migrate!("./migrations")
@@ -62,11 +72,15 @@ impl Server {
         let listener = TcpListener::bind(config.listen)
             .await
             .with_context(|| format!("cannot listen on {}", config.listen))?;
+        let (sender, receiver) = tokio::sync::mpsc::channel(config.commit_queue_capacity.max(1));
+        // Stops when the router, which holds the only sender, is dropped.
+        tokio::spawn(committer::run(pool.clone(), receiver));
         Ok(Self {
             listener,
             router: router(AppState {
                 pool,
                 blobs: Arc::new(blobs),
+                commits: CommitQueue(sender),
             }),
         })
     }
@@ -86,6 +100,13 @@ impl Server {
 pub struct AppState {
     pub pool: PgPool,
     pub blobs: Arc<BlobStore>,
+    commits: CommitQueue,
+}
+
+impl FromRef<AppState> for CommitQueue {
+    fn from_ref(state: &AppState) -> Self {
+        state.commits.clone()
+    }
 }
 
 impl FromRef<AppState> for PgPool {
@@ -104,6 +125,7 @@ fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .merge(blobs::routes())
+        .merge(changes::routes())
         .with_state(state)
 }
 

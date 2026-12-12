@@ -9,18 +9,30 @@ use shunya_api::ErrorResponse;
 #[derive(Debug)]
 pub struct ApiError {
     pub status: StatusCode,
-    pub body: ErrorResponse,
+    /// Boxed to keep `Result<_, ApiError>` small.
+    pub body: Box<ErrorResponse>,
 }
 
 impl ApiError {
     pub fn new(status: StatusCode, error: &str, message: impl Into<String>) -> Self {
         Self {
             status,
-            body: ErrorResponse {
+            body: Box::new(ErrorResponse {
                 error: error.to_owned(),
                 message: message.into(),
-            },
+                ..ErrorResponse::default()
+            }),
         }
+    }
+
+    pub fn with_paths(mut self, paths: Vec<String>) -> Self {
+        self.body.paths = paths;
+        self
+    }
+
+    pub fn with_hashes(mut self, hashes: Vec<String>) -> Self {
+        self.body.hashes = hashes;
+        self
     }
 
     pub fn bad_request(error: &str, message: impl Into<String>) -> Self {
@@ -40,6 +52,6 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(self.body)).into_response()
+        (self.status, Json(*self.body)).into_response()
     }
 }
