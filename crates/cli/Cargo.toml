@@ -9,4 +9,21 @@ name = "shunya"
 path = "src/main.rs"
 
 [dependencies]
+anyhow.workspace = true
 clap.workspace = true
+hex.workspace = true
+reqwest = { workspace = true, features = ["blocking", "json", "query"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+shunya-api.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+futures.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+shunya-server = { path = "../server", features = ["testing"] }
+sqlx.workspace = true
+tokio.workspace = true

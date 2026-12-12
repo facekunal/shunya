@@ -50,6 +50,16 @@ curl -i http://127.0.0.1:7420/healthz   # in another terminal
 
 There is no authentication, so only listen on a trusted network. Migrations run when the server starts.
 
+Run the checks, which CI also runs:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Each test server creates its own database and drops it afterwards, so the database user needs permission to create databases. To test against another Postgres, set `SHUNYA_TEST_DATABASE_URL`. A test run that is killed can leave `shunya_test_*` databases behind; `docker compose down -v` deletes them, along with all other local data.
+
 ## HTTP API
 
 Hashes are SHA-256, written as 64 lowercase hex digits. Errors are JSON: `{"error": "<code>", "message": "..."}`.
@@ -98,14 +108,19 @@ Every read is of one revision. `rev` (or `to`) defaults to head, and the reply n
 
 Each server process has one committer that takes changes from a bounded queue and commits several per Postgres transaction. The transaction locks the single `head` row, so several server processes can share one database and still produce gapless revisions in one order.
 
-The CLI is `cargo run -p shunya-cli -- --help`. It has no commands yet.
+## CLI
 
-Run the checks, which CI also runs:
+`cargo install --path crates/cli` installs `shunya`. A workspace holds only the paths you ask for, all at one revision:
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+shunya init http://127.0.0.1:7420 work   # empty workspace at the current head
+cd work
+shunya add src/payments docs/api.md      # fetch these, at the workspace's revision
+shunya status                            # A, M and D within tracked paths
+shunya commit -m "Fix rounding"          # upload new contents, submit one change
+shunya log src/payments
 ```
 
-Each test server creates its own database and drops it afterwards, so the database user needs permission to create databases. To test against another Postgres, set `SHUNYA_TEST_DATABASE_URL`. A test run that is killed can leave `shunya_test_*` databases behind; `docker compose down -v` deletes them, along with all other local data.
+`status`, `commit` and `log` take `--json`. Every command exits non-zero on failure.
+
+State lives in `.shunya/state.json`. Before sending a change, `commit` saves it in `.shunya/pending.json`; if the outcome is unknown (timeout, crash, 503), the next command resends exactly that change first, so it never commits twice. On a conflict it prints the paths and leaves the workspace as it was. After a commit it moves the workspace to the new revision, fetching what others changed in tracked paths; if that would overwrite something local, it changes no files and asks for `shunya sync` (not built yet).
