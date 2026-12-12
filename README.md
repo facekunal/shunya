@@ -118,9 +118,25 @@ cd work
 shunya add src/payments docs/api.md      # fetch these, at the workspace's revision
 shunya status                            # A, M and D within tracked paths
 shunya commit -m "Fix rounding"          # upload new contents, submit one change
+shunya sync                              # bring tracked paths up to the head
+shunya resolve src/payments/rate.rs      # after settling a conflict by hand
 shunya log src/payments
 ```
 
-`status`, `commit` and `log` take `--json`. Every command exits non-zero on failure.
+`status`, `commit`, `sync`, `resolve` and `log` take `--json`. Every command exits non-zero on failure.
 
-State lives in `.shunya/state.json`. Before sending a change, `commit` saves it in `.shunya/pending.json`; if the outcome is unknown (timeout, crash, 503), the next command resends exactly that change first, so it never commits twice. On a conflict it prints the paths and leaves the workspace as it was. After a commit it moves the workspace to the new revision, fetching what others changed in tracked paths; if that would overwrite something local, it changes no files and asks for `shunya sync` (not built yet).
+State lives in `.shunya/state.json`. Before sending a change, `commit` saves it in `.shunya/pending.json`; if the outcome is unknown (timeout, crash, 503), the next command resends exactly that change first, so it never commits twice. On a conflict it prints the paths and leaves the workspace as it was. After a commit it moves the workspace to the new revision, fetching what others changed in tracked paths; if that would overwrite something local, it changes no files and asks for `shunya sync`.
+
+### Sync and conflicts
+
+`shunya sync` fetches what changed in tracked paths between the workspace's revision and the head, then, for each changed file:
+
+- no local change: takes the upstream version, including a deletion
+- local content already equals upstream: nothing to do
+- changed on both sides (including an edit against a delete, or a file where the other side has a directory): keeps the local file, saves the upstream version as `<path>.shunya-theirs` and marks the path conflicted. Nothing is saved if upstream deleted the file. If a local file stands where upstream has a directory, the copy goes below `<file>.shunya-theirs/`, since nothing can be written below a file.
+
+The workspace then moves to that revision. A local directory that holds only files the sync deletes is not a local change. There is no line-level merging.
+
+`shunya resolve <path>...` marks conflicts at or below each path as resolved, keeping whatever is on disk now, and deletes their `.shunya-theirs` copies. `commit` refuses while any path is conflicted, and files named `*.shunya-theirs` are never committed (unless the repository itself already has a file by that name). A conflicted path stays conflicted through later syncs, with its copy updated, until it is resolved or the local file matches upstream.
+
+Sync never overwrites or deletes local work. It plans and downloads everything before touching a file, checks each file again just before replacing it, and saves its state last, so a sync that is killed partway can simply be run again.

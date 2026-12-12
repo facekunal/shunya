@@ -14,6 +14,13 @@ pub const DIR: &str = ".shunya";
 const STATE: &str = "state.json";
 const PENDING: &str = "pending.json";
 const TMP: &str = "tmp";
+/// Suffix of the file where `shunya sync` saves the upstream side of a conflict.
+pub const THEIRS: &str = ".shunya-theirs";
+
+/// Whether a path is, or is inside, a saved upstream copy (`<path>.shunya-theirs`).
+pub fn is_theirs_copy(path: &str) -> bool {
+    path.split('/').any(|segment| segment.ends_with(THEIRS))
+}
 
 /// What `.shunya/state.json` holds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,6 +37,10 @@ pub struct State {
     /// Set when a commit succeeded but the workspace could not move to its revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_sync: Option<u64>,
+    /// Conflicted paths left by `shunya sync`, each with where the upstream version was
+    /// saved (`None` if upstream deleted it). `commit` refuses until they are resolved.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub conflicts: BTreeMap<String, Option<String>>,
 }
 
 impl State {
@@ -80,6 +91,7 @@ impl Workspace {
                 tracked: BTreeSet::new(),
                 files: BTreeMap::new(),
                 needs_sync: None,
+                conflicts: BTreeMap::new(),
             },
         };
         workspace.save()?;
@@ -262,6 +274,11 @@ impl Workspace {
                 if kind.is_dir() {
                     stack.push((entry.path(), path));
                 } else if kind.is_file() {
+                    // Saved upstream copies are never committed, unless the repository
+                    // itself has a file by that name.
+                    if is_theirs_copy(&path) && !self.state.files.contains_key(&path) {
+                        continue;
+                    }
                     if self.check_repo_path(&path).is_ok() {
                         files.push(path);
                     } else {
@@ -335,6 +352,86 @@ impl Workspace {
                 break;
             }
             if fs::remove_dir(self.disk_path(current)).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The outermost ancestor of `path` that exists on disk as something other than a
+    /// directory (a file or symlink), which would stop `path` from being written.
+    pub fn blocking_ancestor(&self, path: &str) -> Option<String> {
+        let segments: Vec<&str> = path.split('/').collect();
+        let mut dir = self.root.clone();
+        for (i, segment) in segments[..segments.len() - 1].iter().enumerate() {
+            dir.push(segment);
+            match fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Some(segments[..=i].join("/")),
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// Whether `path` is a real directory holding nothing but regular files listed in
+    /// `going` (and directories that hold the same), so that deleting those files removes
+    /// it entirely.
+    pub fn is_dir_of(&self, path: &str, going: &BTreeSet<String>) -> bool {
+        fn check(dir: &Path, prefix: &str, going: &BTreeSet<String>) -> bool {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return false;
+            };
+            let mut any = false;
+            for entry in entries {
+                let Ok(entry) = entry else { return false };
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    return false;
+                };
+                let path = format!("{prefix}/{name}");
+                let Ok(kind) = entry.file_type() else {
+                    return false;
+                };
+                let ok = if kind.is_dir() {
+                    check(&entry.path(), &path, going)
+                } else {
+                    kind.is_file() && going.contains(&path)
+                };
+                if !ok {
+                    return false;
+                }
+                any = true;
+            }
+            any
+        }
+        if self.has_symlinked_parent(path).unwrap_or(true) {
+            return false;
+        }
+        let disk = self.disk_path(path);
+        match fs::symlink_metadata(&disk) {
+            Ok(meta) if meta.is_dir() => check(&disk, path, going),
+            _ => false,
+        }
+    }
+
+    /// Deletes a saved upstream copy, then the directories it leaves empty that were made
+    /// only to hold it. Never deletes a directory.
+    pub fn remove_theirs(&self, theirs: &str) -> anyhow::Result<()> {
+        if !is_theirs_copy(theirs) {
+            bail!("{theirs} is not a saved upstream copy");
+        }
+        let disk = self.disk_path(theirs);
+        match fs::symlink_metadata(&disk) {
+            Ok(meta) if meta.is_file() => {
+                fs::remove_file(&disk).with_context(|| format!("cannot delete {theirs}"))?;
+            }
+            Ok(_) => return Ok(()),
+            Err(_) => return Ok(()),
+        }
+        let mut current = theirs;
+        while let Some(cut) = current.rfind('/') {
+            current = &current[..cut];
+            if !is_theirs_copy(current) || fs::remove_dir(self.disk_path(current)).is_err() {
                 break;
             }
         }
