@@ -1,0 +1,12 @@
+[package]
+name = "shunya-cli"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "shunya"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
