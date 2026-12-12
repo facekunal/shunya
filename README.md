@@ -64,6 +64,30 @@ Hashes are SHA-256, written as 64 lowercase hex digits. Errors are JSON: `{"erro
 
 Contents are stored under `$SHUNYA_DATA_DIR/blobs/ab/cd/<hash>`. A 200 or 201 is sent only once the bytes and the directory entries that name them are synced to disk. Every server process must use the same `SHUNYA_DATA_DIR`.
 
+### Changes
+
+`GET /v1/head` returns `{"rev": N}`. An empty repository is at revision 0.
+
+`POST /v1/changes` submits a change made against `base_rev`:
+
+```json
+{"base_rev": 41, "idempotency_key": "<uuid>", "author": "agent-7", "message": "...",
+ "ops": [{"op": "put", "path": "src/a.rs", "hash": "<sha256>"},
+         {"op": "delete", "path": "src/b.rs"}]}
+```
+
+| Status | Meaning |
+|---|---|
+| 200 `{"rev": 57}` | Committed and durable. A retry with the same key and body returns the same revision. |
+| 409 `conflict` | Nothing applied. `conflicts` lists every path that changed after `base_rev`, and any existing path that would collide (a path cannot be both a file and a directory). |
+| 400 | `invalid_json`, `invalid_path`, `invalid_hash`, `invalid_idempotency_key`, `invalid_text` (a NUL in `author` or `message`), `empty_change`, `too_many_ops` (above 10,000), `duplicate_path`, `path_collision` (the change puts a file below another file it puts), `blob_not_uploaded` (with `hashes`), `base_rev_above_head`, `delete_of_missing_file` (with `paths`) |
+| 422 `idempotency_key_reused` | The key was used for a different change. |
+| 503 `queue_full` or `outcome_unknown` | Retry with the same key. |
+
+A path is UTF-8, `/`-separated and relative, with no empty, `.`, `..` or `.shunya` segment, no backslash and no control character, at most 4096 bytes and 255 bytes per segment. Within a change, deletes apply before puts, so deleting `a` and putting `a/b` is valid.
+
+Each server process has one committer that takes changes from a bounded queue and commits several per Postgres transaction. The transaction locks the single `head` row, so several server processes can share one database and still produce gapless revisions in one order.
+
 The CLI is `cargo run -p shunya-cli -- --help`. It has no commands yet.
 
 Run the checks, which CI also runs:
