@@ -3,7 +3,9 @@
 //! Needs a Postgres whose user may create databases. Set `SHUNYA_TEST_DATABASE_URL`
 //! to use one other than the `docker-compose.yml` default.
 
+use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use sqlx::postgres::{PgConnectOptions, PgConnection};
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection, Executor};
@@ -17,28 +19,34 @@ const DEFAULT_ADMIN_URL: &str = "postgres://shunya:shunya@127.0.0.1:54329/shunya
 // Tests run in parallel, and stock Postgres allows only 100 connections in total.
 const POOL_SIZE: u32 = 3;
 
-/// A running server. Dropping it stops the server and deletes its database and files.
+/// A running server. Dropping it stops the server. The database and data directory
+/// are deleted when the last server using them is dropped.
 pub struct TestServer {
     /// Base URL, such as `http://127.0.0.1:50123`.
     pub url: String,
     task: JoinHandle<std::io::Result<()>>,
-    pub database: TestDatabase,
-    pub data_dir: TempDir,
+    pub database: Arc<TestDatabase>,
+    pub data_dir: Arc<TempDir>,
 }
 
 impl TestServer {
     /// Panics on failure, which is what a test wants.
     pub async fn start() -> Self {
-        let database = TestDatabase::create().await;
-        let data_dir = tempfile::tempdir().expect("create a temporary data directory");
-        let server = Server::bind(Config {
-            database_url: database.url.clone(),
-            data_dir: data_dir.path().to_owned(),
-            listen: ([127, 0, 0, 1], 0).into(),
-            max_db_connections: POOL_SIZE,
-        })
-        .await
-        .expect("start the test server");
+        let database = Arc::new(TestDatabase::create().await);
+        let data_dir = Arc::new(tempfile::tempdir().expect("create a temporary data directory"));
+        Self::start_on(database, data_dir).await
+    }
+
+    /// Another server process on the same database and data directory, as in a
+    /// deployment with several processes, or after a restart.
+    pub async fn start_sibling(&self) -> Self {
+        Self::start_on(self.database.clone(), self.data_dir.clone()).await
+    }
+
+    async fn start_on(database: Arc<TestDatabase>, data_dir: Arc<TempDir>) -> Self {
+        let server = Server::bind(test_config(&database.url, data_dir.path()))
+            .await
+            .expect("start the test server");
         let url = format!("http://{}", server.local_addr().expect("local address"));
         Self {
             url,
@@ -46,6 +54,15 @@ impl TestServer {
             database,
             data_dir,
         }
+    }
+}
+
+fn test_config(database_url: &str, data_dir: &Path) -> Config {
+    Config {
+        database_url: database_url.to_owned(),
+        data_dir: data_dir.to_owned(),
+        listen: ([127, 0, 0, 1], 0).into(),
+        max_db_connections: POOL_SIZE,
     }
 }
 
