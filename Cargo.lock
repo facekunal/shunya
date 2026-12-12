@@ -1299,6 +1299,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "shunya-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "futures",
+ "hex",
+ "reqwest",
+ "serde_json",
+ "sha2",
+ "shunya-server",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "shunya-cli"
 version = "0.1.0"
 dependencies = [
