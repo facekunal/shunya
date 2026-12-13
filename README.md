@@ -75,6 +75,10 @@ What it does not cover: killing a process leaves the operating system's page cac
 
 Each test server creates its own database and drops it afterwards, so the database user needs permission to create databases. To test against another Postgres, set `SHUNYA_TEST_DATABASE_URL`. A test run that is killed can leave `shunya_test_*` databases behind; `docker compose down -v` deletes them, along with all other local data.
 
+### Benchmarks
+
+`crates/bench` measures the v1 targets: `cargo run --release -p shunya-bench -- merge`, `history` or `checkout`. How it works and the latest results are in [docs/benchmarks.md](docs/benchmarks.md).
+
 ## HTTP API
 
 Hashes are SHA-256, written as 64 lowercase hex digits. Errors are JSON: `{"error": "<code>", "message": "..."}`.
