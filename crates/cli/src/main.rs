@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use shunya_api::{ChangeRequest, ErrorResponse, MAX_OPS, Op, is_under};
 
 use crate::client::{Client, Submitted};
-use crate::workspace::{Local, Pending, Workspace, read_file};
+use crate::workspace::{Local, Pending, THEIRS, Workspace, read_file};
 
 /// Client for Shunya, a centralised version control system.
 #[derive(Parser)]
@@ -51,6 +51,16 @@ enum Command {
         /// Author name (default: $SHUNYA_AUTHOR, then $USER).
         #[arg(long)]
         author: Option<String>,
+    },
+    /// Bring tracked paths up to the server's head. Never discards local work: where a
+    /// file changed both locally and upstream, keeps the local file, saves the upstream
+    /// version as `<path>.shunya-theirs` and marks the path conflicted.
+    Sync,
+    /// Mark conflicted paths (or every conflict below a directory) as resolved, keeping
+    /// what is on disk now, and delete their `.shunya-theirs` copies.
+    Resolve {
+        #[arg(required = true)]
+        paths: Vec<String>,
     },
     /// Show changes, newest first, optionally only those touching a path.
     Log {
@@ -107,6 +117,14 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             status(&ws, cli.json)
         }
         Command::Commit { message, author } => commit(message, author, cli.json),
+        Command::Sync => {
+            let (mut ws, client) = open(cli.json)?;
+            sync(&mut ws, &client, cli.json)
+        }
+        Command::Resolve { paths } => {
+            let (mut ws, _) = open(cli.json)?;
+            resolve(&mut ws, &paths, cli.json)
+        }
         Command::Log { path, limit } => {
             let (ws, client) = open(cli.json)?;
             let path = match path {
@@ -288,6 +306,7 @@ fn status(ws: &Workspace, json: bool) -> anyhow::Result<()> {
                 "deleted": changes.deleted,
                 "invalid": changes.invalid,
                 "needs_sync": ws.state.needs_sync,
+                "conflicted": ws.state.conflicts.keys().collect::<Vec<_>>(),
             })
         );
         return Ok(());
@@ -307,6 +326,15 @@ fn status(ws: &Workspace, json: bool) -> anyhow::Result<()> {
     }
     for path in &changes.invalid {
         println!("! {path} (cannot be committed: not a valid path)");
+    }
+    for (path, theirs) in &ws.state.conflicts {
+        match theirs {
+            Some(theirs) => println!("C {path} (upstream version in {theirs})"),
+            None => println!("C {path} (deleted upstream)"),
+        }
+    }
+    if !ws.state.conflicts.is_empty() {
+        println!("Resolve conflicts with `shunya resolve <path>` before committing");
     }
     if changes.is_empty() {
         println!("No changes");
@@ -398,6 +426,13 @@ fn commit(message: String, author: Option<String>, json: bool) -> anyhow::Result
         eprintln!("{}", settled.describe(&ws));
     }
     refuse_if_out_of_sync(&ws)?;
+    if !ws.state.conflicts.is_empty() {
+        let paths: Vec<&str> = ws.state.conflicts.keys().map(String::as_str).collect();
+        bail!(
+            "these paths are conflicted; settle them and run `shunya resolve <path>`:\n  {}",
+            paths.join("\n  ")
+        );
+    }
     let changes = changes(&ws)?;
     if changes.is_empty() {
         if let Some(settled) = settled {
@@ -581,6 +616,262 @@ fn finish_commit(
     ws.state.needs_sync = None;
     ws.save()?;
     Ok(true)
+}
+
+/// What `sync` does with one path that changed upstream.
+enum Plan {
+    /// Already as upstream has it.
+    Clean,
+    /// No local change: take upstream's version (`None` deletes).
+    Apply(Option<String>),
+    /// Changed on both sides: keep the local file; save upstream's version (if any) at
+    /// the given path.
+    Conflict(Option<(String, String)>),
+}
+
+/// Where the upstream side of a conflict on `path` is saved: `<path>.shunya-theirs`, or,
+/// if a local file stands where upstream has a directory, that file's name plus the
+/// suffix, with the rest of the path below it.
+fn theirs_path(ws: &Workspace, path: &str) -> String {
+    match ws.blocking_ancestor(path) {
+        Some(ancestor) => format!("{ancestor}{THEIRS}{}", &path[ancestor.len()..]),
+        None => format!("{path}{THEIRS}"),
+    }
+}
+
+/// Moves the workspace to the server's head. Everything is planned and downloaded before
+/// the first file is touched, a local file is re-read just before it is replaced, and the
+/// state is saved last, so a sync stopped partway can simply be run again.
+fn sync(ws: &mut Workspace, client: &Client, json: bool) -> anyhow::Result<()> {
+    let from = ws.state.base_rev;
+    let to = client.head()?;
+    if to < from {
+        bail!("the server's head ({to}) is behind this workspace ({from})");
+    }
+    let diff = if ws.state.tracked.is_empty() || to == from {
+        Vec::new()
+    } else if ws.state.tracked.contains("") {
+        client.diff(from, to, &[])?
+    } else {
+        let prefixes: Vec<String> = ws.state.tracked.iter().cloned().collect();
+        client.diff(from, to, &prefixes)?
+    };
+
+    let mut files = ws.state.files.clone();
+    let mut plans: Vec<(String, Option<String>, Plan)> = Vec::new();
+    for entry in diff {
+        if !ws.state.is_tracked(&entry.path) {
+            continue;
+        }
+        ws.check_repo_path(&entry.path)?;
+        let local = match ws.local(&entry.path)? {
+            Local::File(hash) => Some(hash),
+            Local::Absent => None,
+            // A directory or symlink in the way counts as a local change.
+            Local::Other => Some(String::new()),
+        };
+        let base = files.get(&entry.path).cloned();
+        let plan = if local == entry.hash {
+            Plan::Clean
+        } else if local == base && !ws.state.conflicts.contains_key(&entry.path) {
+            Plan::Apply(entry.hash.clone())
+        } else {
+            Plan::Conflict(None)
+        };
+        match &entry.hash {
+            Some(hash) => files.insert(entry.path.clone(), hash.clone()),
+            None => files.remove(&entry.path),
+        };
+        plans.push((entry.path, base, plan));
+    }
+    // A put can still be blocked by a local file where upstream now has a directory,
+    // unless that file is one this sync deletes.
+    let deleted: BTreeSet<String> = plans
+        .iter()
+        .filter(|(_, _, plan)| matches!(plan, Plan::Apply(None)))
+        .map(|(path, _, _)| path.clone())
+        .collect();
+    for (path, base, plan) in &mut plans {
+        match plan {
+            Plan::Apply(Some(_)) => {
+                if let Some(ancestor) = ws.blocking_ancestor(path)
+                    && !deleted.contains(&ancestor)
+                {
+                    *plan = Plan::Conflict(None);
+                }
+            }
+            // Upstream turned a directory into a file. The local directory is no local
+            // change if it holds only files this sync deletes.
+            Plan::Conflict(None)
+                if base.is_none()
+                    && files.contains_key(path.as_str())
+                    && !ws.state.conflicts.contains_key(path.as_str())
+                    && ws.is_dir_of(path, &deleted) =>
+            {
+                *plan = Plan::Apply(files.get(path.as_str()).cloned());
+            }
+            _ => {}
+        }
+    }
+    for (path, _, plan) in &mut plans {
+        if let Plan::Conflict(save) = plan
+            && let Some(hash) = files.get(path.as_str())
+        {
+            *save = Some((theirs_path(ws, path), hash.clone()));
+        }
+    }
+    ws.check_case(files.keys().cloned())?;
+
+    // Download everything first.
+    let mut staged = BTreeMap::new();
+    for (_, _, plan) in &plans {
+        let hash = match plan {
+            Plan::Apply(Some(hash)) | Plan::Conflict(Some((_, hash))) => hash,
+            _ => continue,
+        };
+        if !staged.contains_key(hash) {
+            staged.insert(hash.clone(), client.download(hash)?);
+        }
+    }
+    // Checks, just before a file is replaced or deleted, that it still has no local change.
+    let unchanged = |ws: &Workspace, path: &str, base: &Option<String>| -> anyhow::Result<()> {
+        let local = match ws.local(path)? {
+            Local::File(hash) => Some(hash),
+            Local::Absent => None,
+            Local::Other => Some(String::new()),
+        };
+        if &local != base {
+            bail!("{path} changed during the sync; nothing of yours was overwritten, run it again");
+        }
+        Ok(())
+    };
+    let mut updated = Vec::new();
+    for (path, base, plan) in &plans {
+        if let Plan::Apply(None) = plan {
+            unchanged(ws, path, base)?;
+            let keep = ws
+                .state
+                .tracked
+                .iter()
+                .find(|t| is_under(path, t))
+                .cloned()
+                .unwrap_or_default();
+            ws.remove(path, &keep)?;
+            updated.push(path.clone());
+        }
+    }
+    for (path, base, plan) in &plans {
+        if let Plan::Apply(Some(hash)) = plan {
+            unchanged(ws, path, base)?;
+            ws.install(ws.stage(&staged[hash])?, path)?;
+            updated.push(path.clone());
+        }
+    }
+    let mut conflicts = ws.state.conflicts.clone();
+    for (path, _, plan) in &plans {
+        match plan {
+            Plan::Conflict(save) => {
+                // An older copy from an earlier sync is replaced by this one.
+                if let Some(Some(old)) = conflicts.get(path)
+                    && save.as_ref().is_none_or(|(new, _)| new != old)
+                {
+                    ws.remove_theirs(old)?;
+                }
+                if let Some((theirs, hash)) = save {
+                    ws.install(ws.stage(&staged[hash])?, theirs)?;
+                }
+                conflicts.insert(path.clone(), save.as_ref().map(|(t, _)| t.clone()));
+            }
+            Plan::Clean => {
+                // Local now matches upstream, so there is nothing left to resolve.
+                if let Some(Some(old)) = conflicts.remove(path) {
+                    ws.remove_theirs(&old)?;
+                }
+            }
+            Plan::Apply(_) => {}
+        }
+    }
+    updated.sort();
+    ws.state.files = files;
+    ws.state.base_rev = to;
+    ws.state.needs_sync = None;
+    ws.state.conflicts = conflicts;
+    ws.save()?;
+
+    let new_conflicts: Vec<&String> = plans
+        .iter()
+        .filter(|(_, _, plan)| matches!(plan, Plan::Conflict(_)))
+        .map(|(path, _, _)| path)
+        .collect();
+    if json {
+        println!(
+            "{}",
+            json!({
+                "ok": true,
+                "from": from,
+                "rev": to,
+                "updated": updated,
+                "conflicted": ws.state.conflicts.keys().collect::<Vec<_>>(),
+            })
+        );
+        return Ok(());
+    }
+    println!("Synced from revision {from} to {to}");
+    for path in &updated {
+        println!("U {path}");
+    }
+    for path in new_conflicts {
+        match &ws.state.conflicts[path] {
+            Some(theirs) => println!("C {path} (upstream version saved as {theirs})"),
+            None => println!("C {path} (deleted upstream; your version is kept)"),
+        }
+    }
+    if !ws.state.conflicts.is_empty() {
+        println!(
+            "{} conflicted path(s): settle each, then run `shunya resolve <path>`",
+            ws.state.conflicts.len()
+        );
+    }
+    Ok(())
+}
+
+fn resolve(ws: &mut Workspace, typed: &[String], json: bool) -> anyhow::Result<()> {
+    let mut chosen = BTreeSet::new();
+    for typed in typed {
+        let path = ws.repo_path(typed)?;
+        let below: Vec<String> = ws
+            .state
+            .conflicts
+            .keys()
+            .filter(|c| is_under(c, &path))
+            .cloned()
+            .collect();
+        if below.is_empty() {
+            bail!("{typed} is not conflicted");
+        }
+        chosen.extend(below);
+    }
+    for path in &chosen {
+        if let Some(Some(theirs)) = ws.state.conflicts.get(path) {
+            ws.remove_theirs(theirs)?;
+        }
+    }
+    // Saved once all copies are gone: a resolve stopped partway can be run again.
+    for path in &chosen {
+        ws.state.conflicts.remove(path);
+    }
+    ws.save()?;
+    if json {
+        println!(
+            "{}",
+            json!({"ok": true, "resolved": chosen, "conflicted": ws.state.conflicts.keys().collect::<Vec<_>>()})
+        );
+    } else {
+        for path in &chosen {
+            println!("Resolved {path}");
+        }
+    }
+    Ok(())
 }
 
 fn log(client: &Client, path: &str, limit: u64, json: bool) -> anyhow::Result<()> {
